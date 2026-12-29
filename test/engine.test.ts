@@ -1,0 +1,306 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { RuleProvider } from "../core/ai.ts";
+import { Refusal } from "../core/engine.ts";
+import { stateAt, verifyReplay } from "../core/history.ts";
+import type { HistoryEvent, JsonObject, RunStatus } from "../core/types.ts";
+import { setup, until, type Rig } from "./harness.ts";
+
+const small: JsonObject = { order: "SO-1", name: "Ada", email: "ada@example.com", amount: 20, message: "It arrived broken" };
+const start = (r: Rig, workflowId = "refund-triage", input?: JsonObject) => r.engine.startRun({ workflowId, trigger: "manual", by: "Builder", ...(input ? { input } : {}) }).id;
+const status = (r: Rig, id: string) => r.engine.run(id).run.status;
+const done = (r: Rig, id: string, s: RunStatus = "completed") => until(r.clock, () => status(r, id) === s);
+const busyWith = (r: Rig, id: string, key: string) => until(r.clock, () => r.engine.state(id).tasks[key]?.status === "running");
+const effect = (r: Rig, id: string, step: string) => r.engine.effectsOf(id).find((e) => e.stepId === step);
+const types = (r: Rig, id: string) => r.engine.run(id).events.map((e) => e.type);
+
+test("a small refund goes straight through and skips the other path", async () => {
+  const r = setup();
+  const id = start(r, "refund-triage", small);
+  await done(r, id);
+  const s = r.engine.state(id);
+  assert.equal(s.tasks.review!.status, "skipped");
+  assert.equal(s.tasks.decline!.status, "skipped");
+  assert.equal(effect(r, id, "refund")!.calls, 1);
+  assert.match(String((effect(r, id, "tell")!.body as JsonObject).text), /refunded \$20\. Reference rf_/);
+});
+test("a large refund waits for a person, then follows the answer", async () => {
+  for (const approved of [true, false]) {
+    const r = setup();
+    const id = start(r);
+    await until(r.clock, () => r.engine.run(id).run.waitingKey === "review");
+    await r.clock.advance(3_600_000);
+    assert.equal(status(r, id), "running");
+    r.engine.decide(id, "review", approved, "Approver", "ok");
+    assert.throws(() => r.engine.decide(id, "review", !approved, "Approver", ""), (e) => e instanceof Refusal && e.status === 409);
+    await done(r, id);
+    assert.equal(!!effect(r, id, "refund"), approved);
+    assert.equal(!!effect(r, id, "decline"), !approved);
+  }
+});
+test("side by side steps run together and join once", async () => {
+  const r = setup();
+  const id = start(r, "lead-routing");
+  await until(r.clock, () => { const t = r.engine.state(id).tasks; return t.company!.status === "running" && t.intent!.status === "running"; });
+  await done(r, id);
+  assert.equal(types(r, id).filter((t) => t === "run.completed").length, 1);
+  assert.equal(r.engine.run(id).events.filter((e) => e.type === "step.scheduled" && e.key === "score").length, 1);
+});
+test("killing a worker before the call: another one takes over after the lease", async () => {
+  const r = setup();
+  const id = start(r, "refund-triage", small);
+  await busyWith(r, id, "refund");
+  const w = r.engine.state(id).tasks.refund!.worker;
+  r.host.kill(w);
+  const at = r.clock.now();
+  await until(r.clock, () => types(r, id).includes("attempt.lost"));
+  assert.ok(r.clock.now() - at <= 3200 && r.clock.now() - at >= 1000);
+  await done(r, id);
+  const t = r.engine.state(id).tasks.refund!;
+  assert.deepEqual(t.attempts.map((a) => a.outcome), ["worker lost", "completed"]);
+  assert.notEqual(t.attempts[1]!.worker, w);
+  assert.equal(effect(r, id, "refund")!.calls, 1);
+  assert.equal(r.engine.state(id).tasks.order!.attempts.length, 1, "finished steps are not run again");
+});
+test("a worker that dies after the call lands: asked twice, done once", async () => {
+  const r = setup();
+  const id = start(r, "refund-triage", small);
+  r.engine.setFault(id, "refund", "crash", false);
+  await done(r, id);
+  assert.equal(effect(r, id, "refund")!.calls, 2);
+  assert.equal(r.engine.effectsOf(id).filter((e) => e.stepId === "refund").length, 1);
+  assert.equal(r.engine.state(id).tasks.refund!.reused, true);
+  assert.equal(r.engine.workers().length, 1);
+});
+test("a lost reply times out and is retried without a second refund", async () => {
+  const r = setup();
+  const id = start(r, "refund-triage", small);
+  r.engine.setFault(id, "refund", "hang", false);
+  await done(r, id);
+  const t = r.engine.state(id).tasks.refund!;
+  assert.deepEqual(t.attempts.map((a) => a.outcome), ["timed out", "completed"]);
+  assert.equal(effect(r, id, "refund")!.calls, 2);
+});
+test("a result from a worker that lost its lease is thrown away", async () => {
+  const r = setup();
+  const id = start(r, "refund-triage", small);
+  await busyWith(r, id, "refund");
+  const t = r.engine.state(id).tasks.refund!;
+  r.host.kill(t.worker);
+  await until(r.clock, () => r.engine.state(id).tasks.refund!.attempt === 2);
+  const stale = { type: "completed" as const, runId: id, key: "refund", token: t.token, output: { refund: "FORGED" }, port: "out" as const, costMicros: 0, reused: false };
+  assert.equal(r.engine.onWorker(stale), false);
+  await done(r, id);
+  assert.notEqual((r.engine.state(id).tasks.refund!.output as JsonObject).refund, "FORGED");
+  assert.equal(r.engine.onWorker(stale), false);
+});
+test("a restart of the whole engine resumes from storage", async () => {
+  const r = setup();
+  const id = start(r, "refund-triage", small);
+  await busyWith(r, id, "refund");
+  const before = r.engine.run(id).events;
+  r.engine.stop();
+  r.host.kill("worker-1"); r.host.kill("worker-2");
+  await r.clock.advance(20000);
+  const b = r.boot();
+  await until(r.clock, () => b.engine.run(id).run.status === "completed");
+  assert.deepEqual(b.engine.run(id).events.slice(0, before.length), before, "history is only added to");
+  assert.equal(b.engine.state(id).tasks.order!.attempts.length, 1);
+  assert.equal(b.engine.verify(id).ok, true);
+});
+test("no workers: the run waits, then carries on", async () => {
+  const r = setup();
+  const id = start(r, "refund-triage", small);
+  r.host.kill("worker-1"); r.host.kill("worker-2");
+  await r.clock.advance(60000);
+  assert.equal(status(r, id), "running");
+  r.host.start("worker-1");
+  await done(r, id);
+});
+test("failures back off, then stop for a person, then carry on where they stopped", async () => {
+  const r = setup();
+  const id = start(r, "refund-triage", small);
+  r.engine.setFault(id, "refund", "fail", true);
+  await done(r, id, "parked");
+  const t = r.engine.state(id).tasks.refund!;
+  assert.equal(t.attempts.length, 3);
+  const gap = (i: number) => t.attempts[i]!.startedAt - t.attempts[i - 1]!.endedAt!;
+  assert.ok(gap(1) >= 800 && gap(2) >= 1600, `${gap(1)} ${gap(2)}`);
+  assert.equal(effect(r, id, "refund"), undefined);
+  assert.throws(() => r.engine.decide(id, "review", true, "Approver", ""), Refusal);
+  r.engine.redrive(id, "Builder");
+  await done(r, id);
+  assert.equal(r.engine.state(id).tasks.refund!.attempt, 4);
+  assert.equal(r.engine.state(id).tasks.order!.attempts.length, 1);
+  assert.equal(effect(r, id, "refund")!.calls, 1);
+});
+test("undo runs in reverse and includes a call whose result was never known", async () => {
+  const r = setup();
+  const id = start(r, "invoice-intake");
+  r.engine.setFault(id, "post", "hang", true);
+  await done(r, id, "undone");
+  const order = r.engine.run(id).events.flatMap((e) => (e.type === "undo.scheduled" ? [e.of] : []));
+  assert.deepEqual(order, ["post", "pay", "bill"]);
+  assert.deepEqual(r.engine.effectsOf(id).filter((e) => e.writes).map((e) => e.state), ["undone", "undone", "undone"]);
+});
+test("an undo that fails keeps trying, then stops for a person", async () => {
+  const r = setup();
+  const id = start(r, "invoice-intake");
+  r.engine.setFault(id, "post", "fail", true);
+  r.engine.setFault(id, "pay~undo", "fail", true);
+  await done(r, id, "parked");
+  assert.equal(r.engine.state(id).parked!.phase, "undo");
+  assert.equal(effect(r, id, "bill")!.state, "applied");
+  r.engine.redrive(id, "Builder");
+  await done(r, id, "undone");
+  assert.equal(effect(r, id, "bill")!.state, "undone");
+  assert.equal(effect(r, id, "pay")!.state, "undone");
+});
+test("undoing a call that never arrived blocks it from arriving late", async () => {
+  const r = setup();
+  const c = { idempotencyKey: "k", runId: "r", stepId: "s", action: "payments.refund", body: {} };
+  r.sandbox.undo(c);
+  assert.throws(() => r.sandbox.call(c), /already reversed/);
+});
+test("a stopped run can be undone by hand", async () => {
+  const r = setup();
+  const id = start(r, "refund-triage", small);
+  r.engine.setFault(id, "tell", "fail", true);
+  await done(r, id, "parked");
+  r.engine.undo(id, "Builder", "Customer called");
+  await done(r, id, "undone");
+  assert.equal(effect(r, id, "refund")!.state, "undone");
+});
+test("cancel stops work and ignores results that arrive later", async () => {
+  const r = setup();
+  const id = start(r, "refund-triage", small);
+  await busyWith(r, id, "refund");
+  r.engine.cancel(id, "Builder");
+  await r.clock.advance(20000);
+  assert.equal(status(r, id), "cancelled");
+  assert.equal(effect(r, id, "tell"), undefined);
+  assert.equal(r.engine.verify(id).ok, true);
+});
+test("AI spend: reserved before the call, blocked when it could go over, raised on re-drive", async () => {
+  const r = setup();
+  const w = r.engine.workflow("refund-triage");
+  r.engine.saveDraft(w.id, w.draftRev, { draft: { ...w.draft, aiLimitMicros: 1000 } });
+  r.engine.publish(w.id, "Builder", "");
+  const id = start(r, "refund-triage", small);
+  await done(r, id, "parked");
+  assert.equal(r.engine.state(id).parked!.error.code, "SPEND_LIMIT");
+  assert.equal(r.engine.state(id).tasks.reason!.attempts.length, 0, "the call was never made");
+  r.engine.redrive(id, "Builder", { aiLimitMicros: 20000 });
+  await done(r, id);
+  const s = r.engine.state(id);
+  assert.ok(s.aiSpentMicros > 0 && s.aiSpentMicros <= 20000 && s.aiReservedMicros === 0);
+});
+test("AI spend: a call with an unknown result counts at its full reserve", async () => {
+  const r = setup();
+  const id = start(r, "refund-triage", small);
+  r.engine.setFault(id, "reason", "crash", false);
+  await done(r, id);
+  const e = r.engine.run(id).events.find((x) => x.type === "attempt.started" && x.key === "reason");
+  assert.ok(e?.type === "attempt.started" && r.engine.state(id).aiSpentMicros > e.reservedMicros);
+});
+test("a run keeps the version it started with", async () => {
+  const r = setup();
+  const id = start(r);
+  await until(r.clock, () => r.engine.run(id).run.waitingKey !== null);
+  const w = r.engine.workflow("refund-triage");
+  const draft = structuredClone(w.draft);
+  draft.steps = draft.steps.filter((s) => s.id !== "tell");
+  draft.edges = draft.edges.filter((e) => e.to !== "tell");
+  r.engine.saveDraft(w.id, w.draftRev, { draft });
+  r.engine.publish(w.id, "Builder", "");
+  r.engine.decide(id, "review", true, "Approver", "");
+  await done(r, id);
+  assert.ok(effect(r, id, "tell"));
+  const later = r.engine.startRun({ workflowId: w.id, trigger: "manual", by: "Builder", input: small });
+  assert.equal(later.version, 2);
+  await done(r, later.id);
+  assert.equal(effect(r, later.id, "tell"), undefined);
+  assert.throws(() => r.engine.saveDraft(w.id, 1, { name: "old" }), /changed somewhere else/);
+});
+test("timers and approval deadlines survive a restart", async () => {
+  const r = setup();
+  const w = r.engine.workflow("refund-triage");
+  const draft = structuredClone(w.draft);
+  const rev = draft.steps.find((s) => s.id === "review")!;
+  if (rev.kind === "approval") rev.config.expiresMs = 60000;
+  r.engine.saveDraft(w.id, w.draftRev, { draft });
+  r.engine.publish(w.id, "Builder", "");
+  const id = start(r);
+  await until(r.clock, () => r.engine.run(id).run.waitingKey !== null);
+  r.engine.stop();
+  await r.clock.advance(90000);
+  const b = r.boot();
+  await until(r.clock, () => b.engine.run(id).run.status === "completed");
+  assert.ok(b.engine.effectsOf(id).some((e) => e.stepId === "decline"));
+});
+test("schedules fire once each, collapse missed fires and skip while a run is open", async () => {
+  const r = setup();
+  r.engine.setSchedule("lead-routing", "* * * * *", true);
+  await r.clock.advance(180_000);
+  assert.equal(r.engine.runs().length, 3);
+  await r.clock.advance(30_000);
+  r.engine.stop();
+  await r.clock.advance(3_600_000);
+  const b = r.boot();
+  await r.clock.advance(1000);
+  assert.equal(b.engine.runs().length, 4, "an hour offline is one catch-up run");
+  b.engine.setSchedule("refund-triage", "* * * * *", true);
+  b.engine.setSchedule("lead-routing", "* * * * *", false);
+  await r.clock.advance(300_000);
+  assert.equal(b.engine.runs().filter((x) => x.workflowId === "refund-triage").length, 1, "it is waiting for approval");
+  assert.match(b.engine.schedules().find((s) => s.workflowId === "refund-triage")!.lastProblem!, /still open/);
+});
+test("the same dedupe key starts one run", () => {
+  const r = setup();
+  const go = () => r.engine.startRun({ workflowId: "refund-triage", trigger: "webhook", by: "Webhook", dedupeKey: "hook:1" }).id;
+  assert.equal(go(), go());
+});
+test("replay matches, and any edit to history is noticed", async () => {
+  const r = setup();
+  const id = start(r, "refund-triage", small);
+  r.engine.setFault(id, "refund", "fail", false);
+  await done(r, id);
+  const { definition, events } = r.engine.run(id);
+  const ok = verifyReplay(definition, events);
+  assert.ok(ok.ok && ok.facts + ok.decisions === events.length);
+  const edit = (fn: (e: HistoryEvent[]) => void) => { const c = structuredClone(events); fn(c); return verifyReplay(definition, c).ok; };
+  assert.equal(edit((e) => { const x = e.find((v) => v.type === "attempt.completed" && v.key === "small")!; if (x.type === "attempt.completed") x.port = "no"; }), false);
+  assert.equal(edit((e) => { const x = e.find((v) => v.type === "retry.scheduled")!; if (x.type === "retry.scheduled") x.dueAt++; }), false);
+  assert.equal(edit((e) => { e.splice(4, 1); }), false);
+  assert.equal(edit((e) => { e.pop(); }), false);
+  const { steps, ...rest } = definition;
+  assert.equal(verifyReplay({ ...rest, steps: steps.filter((s) => s.id !== "tell") , edges: rest.edges.filter((e) => e.to !== "tell") }, events).ok, false);
+});
+test("time travel shows each step as it was", async () => {
+  const r = setup();
+  const id = start(r, "refund-triage", small);
+  await done(r, id);
+  const { definition, events } = r.engine.run(id);
+  const seq = events.find((e) => e.type === "attempt.started" && e.key === "refund")!.seq;
+  const then = stateAt(definition, events, seq);
+  assert.equal(then.tasks.refund!.status, "running");
+  assert.equal(then.tasks.refund!.output, null);
+  assert.equal(then.tasks.tell!.status, "pending");
+  assert.equal((then.tasks.refund!.input as JsonObject).action, "payments.refund");
+});
+test("old finished runs are cleared, open ones are kept", async () => {
+  const r = setup();
+  const open = start(r);
+  for (let i = 0; i < 205; i++) r.engine.cancel(start(r), "Builder");
+  assert.ok(r.engine.runs().length <= 202);
+  assert.ok(r.engine.runs().some((x) => x.id === open));
+});
+test("a real provider is called with the same interface", async () => {
+  let calls = 0;
+  const base = new RuleProvider();
+  const r = setup({ ai: { id: "t", label: "Test", realModel: true, maxCostMicros: () => 500, run: async (i) => { calls++; return { output: (await base.run(i)).output, costMicros: 321 }; } } });
+  const id = start(r, "refund-triage", small);
+  await done(r, id);
+  assert.equal(calls, 1);
+  assert.equal(r.engine.state(id).aiSpentMicros, 321);
+});
