@@ -1,3 +1,4 @@
+import { workerName } from "../../core/region.ts";
 import type { EngineMessage } from "../../core/engine.ts";
 import type { Role } from "../../core/types.ts";
 import type { FromDemo, ToDemo } from "./demo-backend.ts";
@@ -17,7 +18,7 @@ export interface Backend {
 export interface Hooks { link(l: Link): void; event(m: EngineMessage): void; saved(ok: boolean): void }
 
 function demo(h: Hooks): Backend {
-  const w = new Worker(new URL("./demo-backend.ts", import.meta.url), { type: "module" });
+  const w = new Worker(new URL("./demo-backend.ts", import.meta.url), { type: "module", name: workerName("relayflow") });
   const open = new Map<number, (r: { status: number; body: unknown }) => void>();
   let n = 0;
   let token: string | null = null;

@@ -42,6 +42,12 @@ The hosted demo has no server. It runs the backend in the visitor's browser.
 - **Versions.** Published versions never change, and a run keeps the version it started with.
 - **Schedules.** Five-field cron in UTC. Missed fires become one catch-up run. A fire is skipped while the last scheduled run is still open.
 
+## Prices and places
+
+The browser demo starts in the visitor's own country and currency, out of 244 countries and territories. It reads the browser's time zone, then its language, so it needs no permission and sends nothing to a lookup service. The sign-in page has a list to pick another country. The sample requests, refund limits and invoices use that currency. The AI budget stays in US dollars, because model prices are set in dollars.
+
+Amounts are sample prices rounded to a sensible size for each currency, not live exchange rates. The table is in `core/region.ts`.
+
 ## Run it
 
 Needs Node 24 or later.

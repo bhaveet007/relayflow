@@ -1,3 +1,4 @@
+import { region } from "./region.ts";
 import type { Engine } from "./engine.ts";
 import { makeStep } from "./graph.ts";
 import type { Definition, EdgeDef, Port, StepConfigs, StepDef, StepKind } from "./types.ts";
@@ -8,6 +9,9 @@ function step<K extends StepKind>(kind: K, id: string, name: string, col: number
   const s = makeStep(kind, id, col * COL, row * ROW);
   return { ...s, name, ...more, config: { ...s.config, ...config } } as StepDef;
 }
+/** Sample prices, in the size and currency of the visitor's country. */
+const sum = (n: number) => n * region.scale;
+const sign = region.symbol;
 const link = (from: string, to: string, port: Port = "out"): EdgeDef => ({ id: `${from}.${port}-${to}`, from, port, to });
 const call = (action: string, body: Record<string, string>, undo = false): Partial<StepConfigs["http"]> => ({ target: "sandbox", action, body, undo });
 
@@ -15,13 +19,13 @@ const refund: Definition = {
   onFailure: "park",
   aiLimitMicros: 20000,
   steps: [
-    step("trigger", "start", "Refund requested", 0, 0, { via: "webhook", sample: { order: "SO-48213", name: "Dana Whitlock", email: "dana@example.com", amount: 129, message: "The lamp arrived with a cracked base and the shade is broken. I would like my money back please." } }),
+    step("trigger", "start", "Refund requested", 0, 0, { via: "webhook", sample: { order: "SO-48213", name: "Dana Whitlock", email: "dana@example.com", amount: sum(129), message: "The lamp arrived with a cracked base and the shade is broken. I would like my money back please." } }),
     step("http", "order", "Look up the order", 1, 0, call("orders.get", { order: "{{ trigger.order }}" })),
     step("ai", "reason", "Sort the reason", 2, 0, { task: "classify", instructions: "Read the customer's message and pick the reason for the refund.", input: "{{ trigger.message }}", labels: [{ name: "damaged", hints: "broken, crack, damaged, faulty, scratched" }, { name: "late", hints: "late, never arrived, still waiting, delay" }, { name: "changed_mind", hints: "changed my mind, no longer, do not want" }, { name: "unclear", hints: "" }] }),
-    step("condition", "small", "Small and clear?", 3, 0, { expression: 'trigger.amount <= 50 && steps.reason.label != "unclear"' }),
-    step("approval", "review", "Approve refund", 1, 2, { question: "Refund this customer?", details: { Customer: "{{ trigger.name }}", Amount: "${{ trigger.amount }}", Reason: "{{ steps.reason.label }}", Message: "{{ trigger.message }}" } }),
+    step("condition", "small", "Small and clear?", 3, 0, { expression: `trigger.amount <= ${sum(50)} && steps.reason.label != "unclear"` }),
+    step("approval", "review", "Approve refund", 1, 2, { question: "Refund this customer?", details: { Customer: "{{ trigger.name }}", Amount: `${sign}{{ trigger.amount }}`, Reason: "{{ steps.reason.label }}", Message: "{{ trigger.message }}" } }),
     step("http", "refund", "Send the refund", 2, 2, call("payments.refund", { payment: "{{ steps.order.payment }}", amount: "{{ trigger.amount }}" }, true), { timeoutMs: 5000 }),
-    step("http", "tell", "Tell the customer", 3, 2, call("email.send", { to: "{{ trigger.email }}", subject: "Your refund for {{ trigger.order }}", text: "Hi {{ trigger.name }}, we have refunded ${{ trigger.amount }}. Reference {{ steps.refund.refund }}." })),
+    step("http", "tell", "Tell the customer", 3, 2, call("email.send", { to: "{{ trigger.email }}", subject: "Your refund for {{ trigger.order }}", text: `Hi {{ trigger.name }}, we have refunded ${sign}{{ trigger.amount }}. Reference {{ steps.refund.refund }}.` })),
     step("http", "decline", "Send a kind no", 2, 3, call("email.send", { to: "{{ trigger.email }}", subject: "About your request for {{ trigger.order }}", text: "Hi {{ trigger.name }}, we could not approve this refund. {{ steps.review.comment }}" })),
   ],
   edges: [link("start", "order"), link("order", "reason"), link("reason", "small"), link("small", "refund", "yes"), link("small", "review", "no"), link("review", "refund", "yes"), link("review", "decline", "no"), link("refund", "tell")],
@@ -49,7 +53,7 @@ const invoice: Definition = {
   onFailure: "undo",
   aiLimitMicros: 20000,
   steps: [
-    step("trigger", "start", "Invoice email", 0, 0, { via: "email", sample: { from: "accounts@example.com", text: "Hello, please find our invoice.\nInvoice number: INV-2207\nPurchase order: PO-7741\nTotal due: $1,840.00\nDue date: 2027-01-28" } }),
+    step("trigger", "start", "Invoice email", 0, 0, { via: "email", sample: { from: "accounts@example.com", text: `Hello, please find our invoice.\nInvoice number: INV-2207\nPurchase order: PO-7741\nTotal due: ${sign}${sum(1840).toLocaleString(region.locale, { minimumFractionDigits: region.digits })}\nDue date: 2027-01-28` } }),
     step("ai", "read", "Read the invoice", 1, 0, { task: "extract", instructions: "Pull these fields out of the email.", input: "{{ trigger.text }}", labels: [], fields: [{ name: "invoice_number", type: "text" }, { name: "purchase_order", type: "text" }, { name: "total", type: "number" }, { name: "due_date", type: "date" }] }),
     step("http", "po", "Find the order", 2, 0, call("purchase.find", { po: "{{ steps.read.purchase_order }}" })),
     step("condition", "match", "Amounts match?", 3, 0, { expression: "steps.po.found && abs(steps.po.amount - steps.read.total) < 0.01" }),
@@ -78,7 +82,7 @@ export function seedSamples(e: Engine) {
 export function seedRuns(e: Engine) {
   const go = (workflowId: string, input?: Parameters<Engine["startRun"]>[0]["input"]) => e.startRun({ workflowId, trigger: "sample", by: "Sample data", ...(input ? { input } : {}) });
   go("lead-routing");
-  const stuck = go("refund-triage", { order: "SO-47790", name: "Marcus Oyelaran", email: "marcus@example.com", amount: 34, message: "Still waiting, the parcel never arrived." });
+  const stuck = go("refund-triage", { order: "SO-47790", name: "Marcus Oyelaran", email: "marcus@example.com", amount: sum(34), message: "Still waiting, the parcel never arrived." });
   e.setFault(stuck.id, "tell", "fail", true);
-  go("refund-triage", { order: "SO-48102", name: "Lena Fischer", email: "lena@example.com", amount: 212, message: "The chair leg is broken and the seat is scratched." });
+  go("refund-triage", { order: "SO-48102", name: "Lena Fischer", email: "lena@example.com", amount: sum(212), message: "The chair leg is broken and the seat is scratched." });
 }

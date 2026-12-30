@@ -1,3 +1,4 @@
+import { region } from "./region.ts";
 import type { Store } from "./store.ts";
 import type { Effect, JsonObject } from "./types.ts";
 
@@ -40,7 +41,7 @@ export const ACTIONS: Action[] = [
   { id: "calendar.book", service: "Calendar", title: "Book a call", writes: true, undo: "Cancel the call", body: { with: "{{ trigger.email }}", owner: "" }, returns: ["event", "slot"],
     respond: (_b, r) => ({ event: `evt_${r}`, slot: `Tuesday ${9 + (pct(r) % 7)}:00 UTC` }) },
   { id: "purchase.find", service: "Purchasing", title: "Find a purchase order", writes: false, undo: null, body: { po: "" }, returns: ["po", "found", "amount", "supplier"],
-    respond: (b) => ({ po: b.po ?? null, found: /^PO-\d{4}$/.test(String(b.po ?? "")), amount: 1840, supplier: "Northwind Print (sample)" }) },
+    respond: (b) => ({ po: b.po ?? null, found: /^PO-\d{4}$/.test(String(b.po ?? "")), amount: 1840 * region.scale, supplier: "Northwind Print (sample)" }) },
   { id: "bills.create", service: "Accounting", title: "Create a bill", writes: true, undo: "Void the bill", body: { supplier: "", amount: "" }, returns: ["bill", "state"],
     respond: (_b, r) => ({ bill: `bill_${r}`, state: "draft" }) },
   { id: "ledger.post", service: "Accounting", title: "Post to the ledger", writes: true, undo: "Post a reversing entry", body: { bill: "", amount: "" }, returns: ["entry"],

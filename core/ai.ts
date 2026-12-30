@@ -1,3 +1,4 @@
+import { region } from "./region.ts";
 import type { AiConfig, JsonObject } from "./types.ts";
 
 export interface AiInput {
@@ -29,6 +30,9 @@ export function classifyByRules(text: string, labels: AiConfig["labels"]): JsonO
   return { label: best.name, confidence: Math.round((best.hits.length / total) * 100) / 100, reason: `Matched ${best.hits.map((h) => `“${h}”`).join(", ")}` };
 }
 
+/** The visitor's own symbol, or any common sign, then a number. */
+const PRICE = new RegExp(`(?:${esc(region.symbol.trim())}|[$£€₹¥]) ?(\\d[\\d,]*(?:\\.\\d+)?)`);
+
 export function extractByRules(text: string, fields: AiConfig["fields"]): JsonObject {
   const out: JsonObject = {};
   for (const f of fields) {
@@ -39,7 +43,7 @@ export function extractByRules(text: string, fields: AiConfig["fields"]): JsonOb
     if (f.type === "email") out[f.name] = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/.exec(hay)?.[0] ?? null;
     else if (f.type === "date") out[f.name] = /\d{4}-\d{2}-\d{2}|\d{1,2} [A-Z][a-z]+ \d{4}/.exec(hay)?.[0] ?? null;
     else if (f.type === "number") {
-      const m = (line ? /-?[\d,]+(?:\.\d+)?/ : /[$£€] ?([\d,]+(?:\.\d+)?)/).exec(hay);
+      const m = (line ? /-?[\d,]+(?:\.\d+)?/ : PRICE).exec(hay);
       out[f.name] = m ? Number((m[1] ?? m[0]).replace(/,/g, "")) : null;
     } else out[f.name] = line ?? null;
   }

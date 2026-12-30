@@ -1,3 +1,4 @@
+import { Where } from "../parts/Where.tsx";
 import { useEffect, useState } from "react";
 import { emptyState, record } from "../../../core/history.ts";
 import { makeStep } from "../../../core/graph.ts";
@@ -71,6 +72,7 @@ export function SignIn() {
               </button>
             ))}
             <p className="quiet">{link === "starting" ? "Starting the engine…" : link === "failed" ? "The engine could not start in this browser. Try a recent Chrome, Edge, Firefox or Safari." : link === "offline" ? "The server cannot be reached. Trying again." : "No account needed. All data here is made up."}</p>
+            <Where />
           </div>
         </section>
         <section className="signin-art" aria-label="Example of a run surviving a dead worker">

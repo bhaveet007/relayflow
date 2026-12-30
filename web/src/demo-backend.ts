@@ -1,4 +1,5 @@
 /// <reference lib="webworker" />
+import { nameFor } from "../../core/region.ts";
 import { Api, type ApiReply } from "../../core/api.ts";
 import { RuleProvider } from "../../core/ai.ts";
 import { systemClock } from "../../core/clock.ts";
@@ -20,7 +21,7 @@ export type FromDemo =
   | { type: "event"; event: EngineMessage };
 
 const post = (m: FromDemo) => self.postMessage(m);
-const DB = "relayflow";
+const DB = nameFor("relayflow");
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((ok, no) => {
@@ -108,7 +109,7 @@ async function open(steal: boolean) {
   if (!("locks" in navigator)) { await boot(); return; }
   let stop: (() => void) | null = null;
   try {
-    await navigator.locks.request("relayflow-engine", steal ? { steal: true } : { ifAvailable: true }, async (lock) => {
+    await navigator.locks.request(`${DB}-engine`, steal ? { steal: true } : { ifAvailable: true }, async (lock) => {
       if (!lock) { post({ type: "locked" }); return; }
       stop = await boot();
       await new Promise(() => {});
