@@ -1,5 +1,7 @@
 # Relayflow
 
+**[Open the live demo](https://bhaveet007.github.io/relayflow/)**. It runs in your browser, with sample data and no sign-up.
+
 A workflow builder for operations teams. You draw triggers, conditions, calls, transforms, AI steps and human approvals on a canvas, run the workflow and watch it move. If a worker dies halfway, the run carries on from the same step and does not repeat what it already did.
 
 Three sample workflows are included: refund triage, new-lead routing and invoice intake. All data in them is made up.
